@@ -1,0 +1,14 @@
+.agents/
+.git/
+.github/
+.gitignore
+node_modules/
+tests/
+docs/
+skills-lock.json
+package-lock.json
+README.md
+LICENSE
+CHANGELOG.md
+.DS_Store
+*.aix

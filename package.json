@@ -1,0 +1,19 @@
+{
+  "name": "rokid-follow-up-assistant",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "跟进助手：面向线下面对面交流的实时跟进智能体",
+  "main": "app.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "pack": "aix pack . -o ../follow-up-assistant-v2.0.0.aix -O"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@yodaos-pkg/aix-cli": "0.8.2"
+  }
+}

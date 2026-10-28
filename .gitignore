@@ -1,0 +1,10 @@
+node_modules/
+.agents/
+AGENTS.md
+skills-lock.json
+*.aix
+.DS_Store
+.env
+.env.*
+coverage/
+preview.html

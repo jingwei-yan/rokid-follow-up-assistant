@@ -1,0 +1,11 @@
+{
+  "pages": [
+    "pages/index/index"
+  ],
+  "window": {
+    "navigationBarTitleText": "跟进助手",
+    "viewport": {
+      "width": "device-width"
+    }
+  }
+}
