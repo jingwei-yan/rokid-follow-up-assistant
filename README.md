@@ -35,7 +35,7 @@
 | 语音与手势 | `SpeechRecognition`、`wx.speech.playTTS`、World Awareness | 控制中文短时识别、追问播报、手势去抖和按键回退 |
 | 语义判断 | 宿主 `LanguageModel`、本地 JavaScript 规则 | 构造上下文，解析四类决策，校验缺失字段和更新目标。模型请求超时或响应无法解析时走本地规则 |
 | 事项管理 | `wx.getStorageSync`、`wx.setStorageSync` | 确认后写入，保留最近一次修改前的快照。写入失败时标记「仅会话」 |
-| 开发与验证 | Node.js 20+、`node:test`、AIX CLI 0.8.2、GitHub Actions | 在电脑上测试领域逻辑、生成应用包。仓库 CI 运行单元测试 |
+| 开发与验证 | Node.js 20+、`node:test`、AIX CLI 0.8.2、GitHub Actions | 在电脑上测试领域逻辑、生成应用包。仓库 CI 运行单元测试并打包 |
 
 宿主提供语音、语言模型、设备事件和存储接口。项目负责决定何时调用、如何验证结果、何时允许用户修改事项。应用没有自建后端或数据库。
 
@@ -72,6 +72,7 @@ JS
 
 - [app.json](app.json) 注册页面，[app.js](app.js) 处理应用生命周期。
 - [pages/index/index.ink](pages/index/index.ink) 处理硬件输入、会话、状态切换、确认和屏幕渲染。
+- [语音识别](lib/recognition.js) 和 [模型会话](lib/analysis.js) 管理超时、取消和异常回退。[事项变更](lib/commitments.js) 在确认时核对目标，保留修改前的列表用于撤销。
 - [lib/domain.js](lib/domain.js) 定义提示词、决策校验、中文降级规则、列表窗口和手势分类。
 - [tests/domain.test.js](tests/domain.test.js) 覆盖可独立运行的规则。[架构说明](docs/architecture.md) 标出了容易混淆的决策与写入边界。
 

@@ -33,7 +33,7 @@ Say “我回头把资料发给小王” (“I’ll send the materials to Xiao W
 | Speech and gestures | `SpeechRecognition`, `wx.speech.playTTS`, World Awareness | Short Mandarin recognition sessions, spoken questions, gesture debouncing and button fallback |
 | Decisions | Host `LanguageModel` and local JavaScript rules | Build context, validate four decision types, check missing fields and match update targets. Fall back on timeout or malformed responses |
 | Records | `wx.getStorageSync` and `wx.setStorageSync` | Write after confirmation, retain one undo snapshot and indicate session-only changes after a failed write |
-| Development | Node.js 20+, `node:test`, AIX CLI 0.8.2, GitHub Actions | Run domain tests and build an AIX package locally. CI runs the unit tests |
+| Development | Node.js 20+, `node:test`, AIX CLI 0.8.2, GitHub Actions | Run domain tests and build an AIX package locally. CI runs tests and builds the package |
 
 The host supplies speech, language model, device events and storage APIs. This project controls invocation, validation, the interaction state machine and confirmation. It runs without a separate application backend or database.
 
@@ -70,6 +70,7 @@ The first output is `[ '时间' ]` (time). The second is `PROPOSE`. Neither call
 
 - [app.json](../app.json) registers the page. [app.js](../app.js) handles the application lifecycle.
 - [pages/index/index.ink](../pages/index/index.ink) connects device events, speech and model sessions, state transitions, confirmation and rendering.
+- [Speech](../lib/recognition.js) and [model sessions](../lib/analysis.js) handle timeouts, cancellation and fallback. [Record updates](../lib/commitments.js) recheck the confirmed target and preserve the previous list for undo.
 - [lib/domain.js](../lib/domain.js) contains the prompt, decision validation, Chinese fallback rules, list window and gesture classification.
 - [tests/domain.test.js](../tests/domain.test.js) covers the standalone rules. The [architecture guide](architecture.md) follows each decision through confirmation and storage.
 
