@@ -1,94 +1,53 @@
-# Architecture
+# 从语音输入到本地事项
 
-## 目标
+[项目首页](../README.md) · [验证清单](testing.md) · [领域逻辑](../lib/domain.js) · [Ink 页面](../pages/index/index.ink)
 
-跟进助手把不稳定能力包在确定性的状态机外层：模型负责语义判断，JavaScript 负责权限、状态、校验、确认、持久化和降级。模型不能直接写 Memory。
+应用有两种入口。语音入口从本轮话语判断意图，浏览入口直接选中已有事项。两条路径最终都把变更交给佩戴者确认。
 
-## 运行时分层
-
-```text
-Rokid inputs
-  ├─ Enter / GlobalHook
-  ├─ ArrowUp / ArrowDown
-  ├─ Backspace
-  ├─ Voice Wakeup
-  └─ Head Gesture (optional)
-          │
-          ▼
-Ink page state machine
-  ├─ ASR lifecycle + timeout
-  ├─ LanguageModel lifecycle + timeout
-  ├─ proposal confirmation gate
-  ├─ item selection/action menu
-  └─ undo snapshot
-          │
-          ├──────────────┐
-          ▼              ▼
-LanguageModel       Local fallback
-  semantic decision   conservative capture
-          └──────┬───────┘
-                 ▼
-        normalized proposal
-                 ▼
-          explicit confirm
-                 ▼
-            wx Storage
+```mermaid
+flowchart TD
+  Listen["主键或语音唤醒"] --> ASR["单次中文识别"]
+  ASR -->|取得文本| Analyze["模型判断或本地规则"]
+  ASR -->|失败| Retry["提示重试或选择演示输入"]
+  Analyze -->|IGNORE| Skip["无需跟进"]
+  Analyze -->|ASK| Ask["显示问题并尝试播报"]
+  Ask -->|补充回答| ASR
+  Analyze -->|PROPOSE 或 UPDATE| Review["核对提案"]
+  Browse["滑动选择已有事项"] --> Menu["选择完成或删除"]
+  Menu --> Review
+  Review -->|取消| Keep["保留原列表"]
+  Review -->|确认| Apply["保存旧快照并修改列表"]
+  Apply --> Save["尝试写入本地存储"]
+  Apply -->|8 秒内撤销| Undo["恢复旧快照"]
+  Undo --> Save
 ```
 
-## 状态
+## 在哪里做决定
 
-```text
-IDLE / TRACKING
-  ├─ main key → LISTENING → ANALYZING
-  │                            ├─ IGNORE → IGNORED
-  │                            ├─ ASK → NEEDS_CLARIFICATION → LISTENING
-  │                            └─ PROPOSE / UPDATE → PROPOSED
-  │                                                     ├─ confirm → TRACKING
-  │                                                     └─ reject → IDLE / TRACKING
-  └─ swipe → BROWSING → ITEM_ACTION → PROPOSED
-```
+| 入口 | 实际行为 |
+| --- | --- |
+| `consumeTranscript` → `buildPrompt` | 合并本轮原话、补充回答、当前时间和最多 5 条待跟进记录。时间以 ISO 字符串传递 |
+| `extractJson` → `normalizeDecision` | 解析模型输出。未知决策转为追问。除 `IGNORE` 外，置信度低于 0.55 的决策也转为追问 |
+| `PROPOSE` | 检查负责人、动作和时间是否齐全。对象允许为空。时间按文本保存，不触发日历或定时任务 |
+| `UPDATE` | 只允许将状态为 `pending` 的已知 `targetId` 标为完成。展示字段取自命中的记录。未知目标会触发追问 |
+| `buildQuickCaptureDecision` | 模型不可用、请求超时或解析失败时，按中文动作词、负责人和时间提示生成本地结果。可以忽略、追问或提议新增 |
+| `showMutationProposal` | 从界面选中具体记录后，生成完成或删除提案。删除仅从操作菜单发起 |
 
-`PROPOSED` 是唯一允许进入 Memory mutation 的入口。创建、完成和删除共用同一个确认门。
+模型的 `confidence` 是输出字段，0.55 是应用采用的判断阈值。通过校验仍然可能选错一条真实存在的记录，所以界面会展示具体内容并等待确认。
 
-## 模型边界
+## 写入、撤销与恢复
 
-模型输出先经过 `normalizeDecision()`：
+`confirmProposal` 在修改前复制当前列表。`saveCommitments` 使用 `commit-lens.commitments.v1` 写入最多 30 条记录。新增放在最前面，超过上限时移除末尾记录。写入失败后，当前页面仍可看到改动，并标记「仅会话」。
 
-- 只接受 `IGNORE / ASK / PROPOSE / UPDATE`。
-- 置信度过低降级为 `ASK`。
-- `PROPOSE` 缺负责人、动作或时间时降级为 `ASK`。
-- `UPDATE` 必须匹配一个真实的未完成事项。
-- 模型返回的确认文案不影响实际状态机权限。
+`undoLastMutation` 在 8 秒窗口内恢复最近一次快照，并再次尝试写入。下一次修改会替换快照，隐藏页面也会清除撤销状态。模型不能调用这些写入函数。
 
-## 本地降级
+## 设备时序
 
-`buildQuickCaptureDecision()` 不是第二个模型，只是一个保守兜底：
+| 参数 | 当前实现 | 验证时关注 |
+| --- | --- | --- |
+| 语音识别 | 9 秒超时计时器，识别活动可重置。检测到语音结束后留 650 毫秒等待结果 | 长停顿、尾音和无结果重试 |
+| 追问 | 播报成功时延迟 2.6 秒再听，否则延迟 0.9 秒 | 固定延迟可能与实际播报时长不一致 |
+| 模型 | `promptWithTimeout` 给 `session.prompt` 12 秒，能力检查和会话创建在此之前 | 分别检查初始化失败和请求超时 |
+| 头部手势 | 同类交互共用 1 秒去抖间隔，在浏览、操作菜单和待确认三个状态响应 | 重复点头不可连续跨越多个步骤 |
 
-- 需要显式动作词。
-- 从有限的中文表达中识别负责人和时间提示。
-- 缺字段继续追问。
-- 没有明确动作时返回 `IGNORE`。
-- 生成的提案标记为 `local-fallback`。
-
-它的目标是模型短暂不可用时不丢失一条明确安排，而不是理解任意自然语言。
-
-## 数据一致性
-
-- Storage key 保持 `commit-lens.commitments.v1`，兼容比赛版数据。
-- 每次 mutation 前保留内存快照。
-- Storage 失败时 UI 标记 `sessionOnly`，不会谎报持久化成功。
-- 8 秒撤销恢复完整快照并再次尝试写入 Storage。
-
-## 生命周期
-
-`onHide` / `onUnload` 清理：
-
-- ASR timeout
-- speech-end grace timer
-- clarification timer
-- LanguageModel Session
-- SpeechRecognition Session
-- World Awareness
-
-从后台返回后重新检测能力并启用 World Awareness。
-
+页面隐藏或卸载时释放识别、模型会话和手势监听并清理定时器。重新显示后再检查宿主能力。
