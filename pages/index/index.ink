@@ -7,72 +7,36 @@
 <script setup>
 import wx from 'wx';
 import { LanguageModel } from 'language-model';
+import { startAnalysis } from '../../lib/analysis.js';
+import { createCapture } from '../../lib/recognition.js';
+import { applyProposal, MAX_MEMORY_ITEMS } from '../../lib/commitments.js';
 import {
-  SYSTEM_PROMPT,
   buildMemoryView,
-  buildPrompt,
-  buildQuickCaptureDecision,
   classifyHeadGesture,
-  extractJson,
-  extractTranscript,
   formatClock,
   getErrorMessage,
   getPendingItems,
-  normalizeDecision,
   normalizeText,
 } from '../../lib/domain.js';
 
 const STORAGE_KEY = 'commit-lens.commitments.v1';
-const SPEECH_LANG = 'zh-CN';
-const ASR_TIMEOUT_MS = 9000;
-const SPEECH_END_GRACE_MS = 650;
 const CLARIFICATION_DELAY_MS = 2600;
-const MODEL_TIMEOUT_MS = 12000;
 const UNDO_WINDOW_MS = 8000;
 const HEAD_GESTURE_DEBOUNCE_MS = 1000;
-const MAX_MEMORY_ITEMS = 30;
 const MEMORY_VIEW_LIMIT = 3;
 const DEMO_TRANSCRIPT = '我今晚把测试链接发给小王，明天下午一起验证眼镜端效果。';
-
-function makeId(prefix) {
-  return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
-function cloneCommitments(items) {
-  return items.map((item) => ({ ...item }));
-}
 
 function debugLog(scope, event, details = {}) {
   console.log(`[跟进助手][${scope}] ${event}`, details);
 }
 
-function promptWithTimeout(session, prompt, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try {
-        session.destroy();
-      } catch (_) {}
-      reject(new Error('模型响应超时'));
-    }, timeoutMs);
+const ACTIONS = [
+  { id: 'complete', label: '标记完成' },
+  { id: 'delete', label: '删除事项' },
+];
 
-    session.prompt(prompt).then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(error);
-      }
-    );
-  });
+function actionItems(index) {
+  return ACTIONS.map((action, i) => ({ ...action, selected: i === index }));
 }
 
 export default {
@@ -97,10 +61,7 @@ export default {
     memoryEmpty: true,
     lastSavedAt: '--:--',
     selectedPositionText: '',
-    actionItems: [
-      { id: 'complete', label: '标记完成', selected: true },
-      { id: 'delete', label: '删除事项', selected: false },
-    ],
+    actionItems: [],
     worldAwarenessReady: false,
     fallbackActive: false,
     sessionOnly: false,
@@ -110,17 +71,11 @@ export default {
 
   onLoad() {
     this.recognition = null;
-    this.modelSession = null;
-    this.asrTimer = null;
-    this.speechEndTimer = null;
+    this.analysis = null;
     this.clarificationTimer = null;
     this.undoTimer = null;
-    this.finalTranscript = '';
-    this.recognitionFailed = false;
-    this.listeningPurpose = 'new';
     this.baseTranscript = '';
     this.clarificationAnswer = '';
-    this.analysisSourceText = '';
     this.lastAnalysisTranscript = '';
     this.pendingProposal = null;
     this.commitments = [];
@@ -133,8 +88,6 @@ export default {
     this.worldAwarenessEnabled = false;
     debugLog('LIFECYCLE', 'page-load');
     this.loadCommitments();
-    this.enablePageWorldAwareness();
-    this.refreshCapabilities();
   },
 
   onShow() {
@@ -146,15 +99,8 @@ export default {
   onHide() {
     this.pageHidden = true;
     const interruptedPhase = this.data.phase;
-    this.clearAsrTimer();
-    this.clearSpeechEndTimer();
-    this.clearClarificationTimer();
-    this.clearUndoTimer();
-    this.undoSnapshot = null;
+    this.releaseResources();
     this.setData({ undoAvailable: false });
-    this.disposeRecognition();
-    this.destroyModelSession();
-    this.disablePageWorldAwareness();
 
     if (interruptedPhase === 'LISTENING' || interruptedPhase === 'ANALYZING') {
       this.recoveryMode = interruptedPhase === 'ANALYZING' ? 'analyze' : 'listen';
@@ -171,12 +117,18 @@ export default {
   },
 
   onUnload() {
-    this.clearAsrTimer();
-    this.clearSpeechEndTimer();
+    this.pageHidden = true;
+    this.releaseResources();
+  },
+
+  releaseResources() {
     this.clearClarificationTimer();
     this.clearUndoTimer();
-    this.disposeRecognition();
-    this.destroyModelSession();
+    this.undoSnapshot = null;
+    if (this.recognition) this.recognition.cancel();
+    if (this.analysis) this.analysis.cancel();
+    this.recognition = null;
+    this.analysis = null;
     this.disablePageWorldAwareness();
   },
 
@@ -231,9 +183,8 @@ export default {
     }
   },
 
-  onVoiceWakeup(event) {
-    const keyword = normalizeText(event && event.keyword);
-    debugLog('INPUT', 'voice-wakeup', { keyword, phase: this.data.phase });
+  onVoiceWakeup() {
+    debugLog('INPUT', 'voice-wakeup', { phase: this.data.phase });
     if (this.data.isBusy) return;
     if (['IDLE', 'TRACKING', 'IGNORED', 'BROWSING'].includes(this.data.phase)) {
       this.selectedCommitmentId = '';
@@ -313,7 +264,7 @@ export default {
       debugLog('CAPABILITY', 'model-check-failed', { error: getErrorMessage(error) });
     }
     debugLog('CAPABILITY', 'checked', { recognitionAvailable, modelAvailability });
-    if (!recognitionAvailable) {
+    if (!this.pageHidden && !recognitionAvailable) {
       this.recoveryMode = 'listen';
       this.setData({
         lastError: '当前宿主未提供语音识别，可使用演示输入验证 Agent 流程',
@@ -324,11 +275,14 @@ export default {
   loadCommitments() {
     try {
       const stored = wx.getStorageSync(STORAGE_KEY);
+      if (stored && !Array.isArray(stored)) throw new Error('Invalid storage format');
+      this.storageReadable = true;
       this.commitments = Array.isArray(stored)
         ? stored.filter((item) => item && item.id && item.action).slice(0, MAX_MEMORY_ITEMS)
         : [];
       this.setData({ sessionOnly: false });
     } catch (error) {
+      this.storageReadable = false;
       this.commitments = [];
       this.setData({
         sessionOnly: true,
@@ -339,6 +293,11 @@ export default {
   },
 
   saveCommitments() {
+    // A failed read must never replace existing records with a partial session.
+    if (!this.storageReadable) {
+      this.refreshMemoryView();
+      return false;
+    }
     let persisted = true;
     try {
       wx.setStorageSync(STORAGE_KEY, this.commitments.slice(0, MAX_MEMORY_ITEMS));
@@ -364,23 +323,13 @@ export default {
     });
   },
 
-  clearAsrTimer() {
-    if (this.asrTimer) clearTimeout(this.asrTimer);
-    this.asrTimer = null;
-  },
-
-  clearSpeechEndTimer() {
-    if (this.speechEndTimer) clearTimeout(this.speechEndTimer);
-    this.speechEndTimer = null;
-  },
-
   clearClarificationTimer() {
-    if (this.clarificationTimer) clearTimeout(this.clarificationTimer);
+    if (this.clarificationTimer != null) clearTimeout(this.clarificationTimer);
     this.clarificationTimer = null;
   },
 
   clearUndoTimer() {
-    if (this.undoTimer) clearTimeout(this.undoTimer);
+    if (this.undoTimer != null) clearTimeout(this.undoTimer);
     this.undoTimer = null;
   },
 
@@ -397,7 +346,7 @@ export default {
 
   undoLastMutation() {
     if (!this.undoSnapshot) return;
-    this.commitments = cloneCommitments(this.undoSnapshot);
+    this.commitments = this.undoSnapshot;
     this.undoSnapshot = null;
     this.clearUndoTimer();
     const persisted = this.saveCommitments();
@@ -413,18 +362,6 @@ export default {
     this.speak('已撤销');
   },
 
-  scheduleSpeechEnd(recognition) {
-    this.clearSpeechEndTimer();
-    this.setData({ statusText: '听到你说完了，正在生成文本' });
-    this.speechEndTimer = setTimeout(() => {
-      this.speechEndTimer = null;
-      if (this.recognition !== recognition || this.data.phase !== 'LISTENING') return;
-      try {
-        recognition.stop();
-      } catch (_) {}
-    }, SPEECH_END_GRACE_MS);
-  },
-
   scheduleClarificationListening(delayMs = CLARIFICATION_DELAY_MS) {
     this.clearClarificationTimer();
     this.clarificationTimer = setTimeout(() => {
@@ -434,145 +371,16 @@ export default {
     }, delayMs);
   },
 
-  refreshAsrTimer() {
-    this.clearAsrTimer();
-    this.asrTimer = setTimeout(() => {
-      if (this.data.phase !== 'LISTENING' || !this.recognition) return;
-      try {
-        this.recognition.stop();
-      } catch (_) {}
-    }, ASR_TIMEOUT_MS);
-  },
-
-  disposeRecognition() {
-    this.clearSpeechEndTimer();
-    const recognition = this.recognition;
-    if (!recognition) return;
-    try {
-      recognition.onstart = null;
-      recognition.onaudiostart = null;
-      recognition.onsoundstart = null;
-      recognition.onspeechstart = null;
-      recognition.onspeechend = null;
-      recognition.onsoundend = null;
-      recognition.onaudioend = null;
-      recognition.onresult = null;
-      recognition.onnomatch = null;
-      recognition.onerror = null;
-      recognition.onend = null;
-      recognition.abort();
-    } catch (_) {}
-    this.recognition = null;
-  },
-
-  releaseRecognition(recognition) {
-    if (this.recognition === recognition) this.recognition = null;
-  },
-
-  bindRecognition() {
-    if (typeof SpeechRecognition === 'undefined') return false;
-    this.disposeRecognition();
-    const recognition = new SpeechRecognition();
-    recognition.lang = SPEECH_LANG;
-    recognition.continuous = false;
-    recognition.interimResults = true;
-    recognition.maxAlternatives = 1;
-
-    recognition.onstart = () => {
-      this.refreshAsrTimer();
-      this.setData({
-        phase: 'LISTENING',
-        phaseLabel: this.listeningPurpose === 'clarify' ? '补充中' : '聆听中',
-        statusText: '自然说完即可，不需要再次触碰镜腿',
-      });
-    };
-    recognition.onaudiostart = () => this.refreshAsrTimer();
-    recognition.onsoundstart = () => this.refreshAsrTimer();
-    recognition.onspeechstart = () => {
-      this.clearSpeechEndTimer();
-      this.refreshAsrTimer();
-    };
-    recognition.onspeechend = () => this.scheduleSpeechEnd(recognition);
-    recognition.onresult = (event) => {
-      const { transcript, hasFinal } = extractTranscript(event);
-      this.refreshAsrTimer();
-      if (transcript) this.setData({ liveTranscript: transcript });
-      if (hasFinal && transcript) {
-        this.finalTranscript = transcript;
-        this.scheduleSpeechEnd(recognition);
-      }
-    };
-    recognition.onnomatch = () => {
-      this.setData({ statusText: '没有听清，正在结束本轮' });
-    };
-    recognition.onerror = (event) => {
-      debugLog('ASR', 'error', { error: event && event.error, message: event && event.message });
-      this.clearAsrTimer();
-      this.clearSpeechEndTimer();
-      this.releaseRecognition(recognition);
-      this.recognitionFailed = true;
-      this.recoveryMode = 'listen';
-      this.lastAnalysisTranscript = '';
-      this.setData({
-        phase: 'ERROR',
-        phaseLabel: '没有听清',
-        statusText: '请检查麦克风权限，或重新聆听',
-        isBusy: false,
-        primaryLabel: '重新聆听',
-        interactionHint: '主键：重试 · 页面按钮：演示输入',
-        lastError: '语音识别暂时不可用',
-      });
-    };
-    recognition.onend = async () => {
-      this.clearAsrTimer();
-      this.clearSpeechEndTimer();
-      this.releaseRecognition(recognition);
-      if (this.recognitionFailed || this.pageHidden) return;
-      const transcript = normalizeText(this.finalTranscript || this.data.liveTranscript);
-      this.setData({ isBusy: false, liveTranscript: '' });
-      if (!transcript) {
-        this.recoveryMode = 'listen';
-        this.setData({
-          phase: 'ERROR',
-          phaseLabel: '没有听清',
-          statusText: '请靠近麦克风，用一句完整的话重新说明',
-          primaryLabel: '重新聆听',
-          interactionHint: '主键：重试 · 页面按钮：演示输入',
-        });
-        return;
-      }
-      await this.consumeTranscript(transcript, this.listeningPurpose);
-    };
-
-    this.recognition = recognition;
-    return true;
-  },
-
   beginListening(purpose = 'new') {
-    if (this.data.isBusy) return;
+    if (this.pageHidden || this.data.isBusy) return;
     this.clearClarificationTimer();
     this.clearUndoTimer();
-    this.setData({ undoAvailable: false });
-    if (!this.bindRecognition()) {
-      this.recoveryMode = 'listen';
-      this.setData({
-        phase: 'ERROR',
-        phaseLabel: '语音不可用',
-        statusText: '当前宿主没有提供语音识别',
-        primaryLabel: '重新检测',
-        interactionHint: '页面按钮：使用演示输入验证流程',
-        lastError: 'SpeechRecognition 不可用',
-      });
-      return;
-    }
-
-    this.listeningPurpose = purpose;
-    this.finalTranscript = '';
-    this.recognitionFailed = false;
+    this.undoSnapshot = null;
+    this.recoveryMode = 'listen';
+    this.lastAnalysisTranscript = '';
     if (purpose === 'new') {
       this.baseTranscript = '';
       this.clarificationAnswer = '';
-      this.lastAnalysisTranscript = '';
     }
     this.setData({
       phase: 'LISTENING',
@@ -580,56 +388,49 @@ export default {
       statusText: purpose === 'clarify' ? this.data.questionText : '说出刚刚形成的后续事项',
       liveTranscript: '',
       isBusy: true,
+      undoAvailable: false,
       primaryLabel: '结束聆听',
-      interactionHint: '说完自动继续 · 主键仅作手动结束兜底',
+      interactionHint: '说完自动继续 · 主键可手动结束',
       fallbackActive: false,
       lastError: '',
     });
 
+    if (typeof SpeechRecognition === 'undefined') {
+      this.listeningError('当前宿主没有提供语音识别');
+      return;
+    }
     try {
-      this.recognition.start();
-    } catch (error) {
-      this.disposeRecognition();
-      this.recoveryMode = 'listen';
-      this.setData({
-        phase: 'ERROR',
-        phaseLabel: '启动失败',
-        statusText: '请确认页面仍在前台并再次尝试',
-        isBusy: false,
-        primaryLabel: '重新聆听',
-        interactionHint: '主键：重试 · 页面按钮：演示输入',
-        lastError: getErrorMessage(error),
+      this.recognition = createCapture(SpeechRecognition, {
+        onText: (liveTranscript) => this.setData({ liveTranscript }),
+        onFinishing: () => this.setData({ statusText: '正在结束识别并生成文本' }),
+        onError: () => this.listeningError('请检查麦克风权限，或重新聆听'),
+        onEnd: (text) => {
+          this.recognition = null;
+          if (!text) {
+            this.listeningError('请靠近麦克风，用一句完整的话重新说明');
+            return;
+          }
+          this.consumeTranscript(text, purpose);
+        },
       });
+      this.recognition.start();
+    } catch (_) {
+      this.listeningError('请确认页面仍在前台并再次尝试');
     }
   },
 
-  stopListening() {
-    if (!this.recognition) return;
-    this.clearSpeechEndTimer();
-    try {
-      this.recognition.stop();
-      this.setData({ statusText: '正在结束识别并生成文本' });
-    } catch (error) {
-      this.setData({ lastError: getErrorMessage(error) });
-    }
-  },
-
-  destroyModelSession() {
-    if (!this.modelSession) return;
-    try {
-      this.modelSession.destroy();
-    } catch (_) {}
-    this.modelSession = null;
-  },
-
-  async createModelSession() {
-    const availability = await LanguageModel.availability();
-    if (availability !== 'available') throw new Error('LanguageModel 不可用');
-    this.destroyModelSession();
-    this.modelSession = await LanguageModel.create({
-      initialPrompts: [{ role: 'system', content: SYSTEM_PROMPT }],
+  listeningError(statusText) {
+    if (this.recognition) this.recognition.cancel();
+    this.recognition = null;
+    this.setData({
+      phase: 'ERROR',
+      phaseLabel: '没有听清',
+      statusText,
+      isBusy: false,
+      primaryLabel: '重新聆听',
+      interactionHint: '主键：重试 · 页面按钮：演示输入',
+      lastError: '语音识别暂时不可用',
     });
-    return this.modelSession;
   },
 
   async consumeTranscript(transcript, purpose) {
@@ -641,13 +442,13 @@ export default {
       this.baseTranscript = transcript;
       this.clarificationAnswer = '';
     }
-    this.analysisSourceText = this.clarificationAnswer
+    this.lastAnalysisTranscript = this.clarificationAnswer
       ? `${this.baseTranscript}；补充：${this.clarificationAnswer}`
       : this.baseTranscript;
-    this.lastAnalysisTranscript = this.analysisSourceText;
     this.recoveryMode = 'analyze';
     this.setData({
-      lastTranscript: this.analysisSourceText,
+      lastTranscript: this.lastAnalysisTranscript,
+      liveTranscript: '',
       phase: 'ANALYZING',
       phaseLabel: '分析中',
       statusText: '正在判断是否需要跟进，并补齐关键信息',
@@ -658,35 +459,15 @@ export default {
       lastError: '',
     });
 
-    let session = null;
-    try {
-      session = await this.createModelSession();
-      const response = await promptWithTimeout(
-        session,
-        buildPrompt(this.baseTranscript, this.clarificationAnswer, this.commitments),
-        MODEL_TIMEOUT_MS
-      );
-      if (this.pageHidden) return;
-      const decision = normalizeDecision(extractJson(response), this.commitments);
-      this.applyDecision(decision);
-    } catch (error) {
-      if (this.pageHidden) return;
-      debugLog('LM', 'fallback', { error: getErrorMessage(error) });
-      const fallback = buildQuickCaptureDecision(this.baseTranscript, this.clarificationAnswer);
-      this.setData({
-        fallbackActive: true,
-        lastError: '',
-      });
-      this.applyDecision(fallback);
-    } finally {
-      if (session) {
-        try {
-          session.destroy();
-        } catch (_) {}
-      }
-      if (this.modelSession === session) this.modelSession = null;
-      this.setData({ isBusy: false });
-    }
+    const request = startAnalysis(
+      LanguageModel, this.baseTranscript, this.clarificationAnswer, this.commitments
+    );
+    this.analysis = request;
+    const decision = await request.result;
+    if (!decision || this.analysis !== request || this.pageHidden) return;
+    this.analysis = null;
+    this.setData({ isBusy: false, fallbackActive: !!decision.fallback });
+    this.applyDecision(decision);
   },
 
   applyDecision(decision) {
@@ -721,12 +502,13 @@ export default {
     this.pendingProposal = {
       kind: decision.decision === 'UPDATE' ? 'complete' : 'create',
       ...decision,
-      sourceTranscript: this.analysisSourceText,
     };
     this.setData({
       phase: 'PROPOSED',
       phaseLabel: '等待确认',
-      statusText: decision.fallback ? '模型未完成，已保留原话作为快速暂存' : '请确认后加入待跟进',
+      statusText: decision.decision === 'UPDATE'
+        ? '请核对要标记完成的事项'
+        : decision.fallback ? '模型未完成，已保留原话作为快速暂存' : '请确认后加入待跟进',
       questionText: '',
       proposalOwner: decision.owner,
       proposalAction: decision.action,
@@ -750,33 +532,14 @@ export default {
 
   confirmProposal() {
     const proposal = this.pendingProposal;
-    if (!proposal) return;
-    const snapshot = cloneCommitments(this.commitments);
-    const now = new Date().toISOString();
-
-    if (proposal.kind === 'complete') {
-      this.commitments = this.commitments.map((item) =>
-        item.id === proposal.targetId ? { ...item, status: 'completed', completedAt: now } : item
-      );
-    } else if (proposal.kind === 'delete') {
-      this.commitments = this.commitments.filter((item) => item.id !== proposal.targetId);
-    } else {
-      this.commitments = [
-        {
-          id: makeId('commitment'),
-          owner: proposal.owner,
-          action: proposal.action,
-          counterparty: proposal.counterparty || '当前交流对象',
-          deadlineText: proposal.deadlineText,
-          followUp: proposal.followUp || '',
-          source: proposal.fallback ? 'local-fallback' : 'language-model',
-          status: 'pending',
-          confirmedAt: now,
-          completedAt: '',
-        },
-        ...this.commitments,
-      ].slice(0, MAX_MEMORY_ITEMS);
+    if (this.data.phase !== 'PROPOSED' || !proposal) return;
+    const snapshot = this.commitments;
+    const next = applyProposal(snapshot, proposal);
+    if (!next) {
+      this.rejectProposal();
+      return;
     }
+    this.commitments = next;
 
     const persisted = this.saveCommitments();
     this.armUndo(snapshot);
@@ -862,43 +625,27 @@ export default {
       phase: 'ITEM_ACTION',
       phaseLabel: '选择操作',
       statusText: target.action,
-      actionItems: [
-        { id: 'complete', label: '标记完成', selected: true },
-        { id: 'delete', label: '删除事项', selected: false },
-      ],
+      actionItems: actionItems(this.actionIndex),
       primaryLabel: '确认操作',
       interactionHint: '上下滑：选择 · 主键或点头：继续 · 返回：取消',
     });
   },
 
   moveAction(delta) {
-    const actions = ['complete', 'delete'];
-    this.actionIndex = (this.actionIndex + delta + actions.length) % actions.length;
-    this.setData({
-      actionItems: [
-        { id: 'complete', label: '标记完成', selected: this.actionIndex === 0 },
-        { id: 'delete', label: '删除事项', selected: this.actionIndex === 1 },
-      ],
-    });
+    this.actionIndex = (this.actionIndex + delta + ACTIONS.length) % ACTIONS.length;
+    this.setData({ actionItems: actionItems(this.actionIndex) });
   },
 
   chooseItemAction() {
-    if (this.actionIndex === 1) this.requestDeleteSelected();
-    else this.requestCompleteSelected();
-  },
-
-  requestCompleteSelected() {
     const target = this.commitments.find(
       (item) => item.id === this.selectedCommitmentId && item.status === 'pending'
     );
-    if (!target) return;
-    this.showMutationProposal('complete', target, `标记“${target.action}”为已完成？`);
-  },
-
-  requestDeleteSelected() {
-    const target = this.commitments.find((item) => item.id === this.selectedCommitmentId);
-    if (!target) return;
-    this.showMutationProposal('delete', target, `删除“${target.action}”？删除后仍可立即撤销。`);
+    if (!target) return this.exitBrowsing();
+    const kind = ACTIONS[this.actionIndex].id;
+    const question = kind === 'delete'
+      ? `删除“${target.action}”？删除后仍可立即撤销。`
+      : `标记“${target.action}”为已完成？`;
+    this.showMutationProposal(kind, target, question);
   },
 
   showMutationProposal(kind, target, confirmationText) {
@@ -938,7 +685,7 @@ export default {
 
   handlePrimaryAction() {
     if (this.data.phase === 'LISTENING') {
-      this.stopListening();
+      if (this.recognition) this.recognition.stop();
       return;
     }
     if (this.data.isBusy) return;
@@ -1193,8 +940,8 @@ export default {
 
 .example-guide {
   flex: 1;
-  min-height: 116px;
-  padding: 12px;
+  min-height: 104px;
+  padding: 8px;
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -1301,7 +1048,7 @@ export default {
 
 .memory-panel {
   flex: 1;
-  min-height: 100px;
+  min-height: 64px;
   padding: 8px 10px;
 }
 

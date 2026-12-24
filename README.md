@@ -1,153 +1,85 @@
 # 跟进助手
 
-面向线下面对面交流的随身跟进智能体。交流结束后，佩戴者主动说出刚形成的后续安排，Agent 判断是否需要跟进、补齐关键信息，并在确认后保存为可浏览、可完成、可删除和可撤销的本地事项。
+中文 · [English](docs/README.en.md) · [架构与状态机](docs/architecture.md) · [测试与真机检查](docs/testing.md) · [更新记录](CHANGELOG.md)
 
-> 对外产品名称统一为「跟进助手」。`rokid-follow-up-assistant` 仅作为 GitHub/npm 等场景下的 ASCII 技术标识，不是第二个产品名。
+**一款为 Rokid 智能眼镜设计的中文语音跟进助手。** 面对面沟通结束后，按下主键说出刚约好的事。眼镜会显示谁、在什么时间、为谁做什么。缺少信息时会追问，确认后才保存。之后可以滑动镜腿浏览事项，标记完成或删除。
 
-它不持续监听谈话，也不是一个普通语音待办：核心体验发生在用户双手仍被占用、又不想打断现场交流去操作手机的十几秒内。
+应用按需启动一次短时聆听。主要操作可以用主键、返回键和镜腿滑动完成，支持头部手势的宿主还可以用点头或摇头回应。
 
-## 为什么是眼镜
-
-- 交流刚结束时上下文最完整，但掏手机记录会打断现场节奏。
-- 主键启动一次短时聆听，说完自动进入 Agent 流程。
-- 镜腿上下滑浏览事项，HUD 始终高亮当前目标，避免误操作“最近一条”。
-- 主键/返回键是可靠主路径；宿主支持时，点头确认、摇头取消。
-- 澄清问题通过 TTS + HUD 同时反馈，用户不必持续盯屏。
-
-## Agent Loop
-
-```text
-主动唤醒
-→ 一次短时 ASR
-→ 结合已有待跟进状态进行判断
-→ 忽略 / 追问 / 提案 / 状态更新
-→ 用户显式确认
-→ 本地 Memory 写入
-→ 镜腿浏览、完成、删除或撤销
-```
-
-模型不会直接修改数据。所有新增、完成和删除都先生成提案，只有用户确认后才调用本地 Memory 工具。
-
-## 眼镜端操作
-
-| 状态 | 操作 | 结果 |
-| --- | --- | --- |
-| 空闲 | 主键 | 开始一次短时聆听 |
-| 聆听中 | 自然说完 | 自动结束 ASR 并进入分析 |
-| 待补充 | 等待 TTS 后直接回答 | 自动完成澄清 |
-| 待确认 | 主键或点头 | 新增、完成或删除 |
-| 待确认 | 返回键或摇头 | 取消提案，不修改数据 |
-| 空闲/待跟进 | 上下滑镜腿 | 浏览并高亮未完成事项 |
-| 浏览中 | 主键或点头 | 打开“标记完成 / 删除事项” |
-| 刚完成修改 | 8 秒内按返回 | 撤销刚刚的修改 |
-
-头部手势是渐进增强，不是核心流程依赖。收不到 World Awareness 事件时，主键和返回键仍能完成全部操作。
-
-## 分层兜底
-
-| 失败点 | 行为 |
+| 核对提案 | 确认后查看待跟进列表 |
 | --- | --- |
-| ASR 没有结果 | 不调用模型、不写入数据，允许重新聆听 |
-| ASR 不可用 | 显示明确错误，并提供仅用于验证 Agent 流程的演示输入 |
-| LanguageModel 超时/不可用 | 12 秒后切换本地快速暂存规则 |
-| 模型输出无法解析 | 保留原话，进入显式标记的降级提案或继续追问 |
-| 本地规则不确定 | 不编造字段，只追问负责人或时间 |
-| Storage 写入失败 | 保留本次会话状态，并显示“仅会话” |
-| TTS 不可用 | 继续依赖 HUD 文本，不阻断流程 |
-| 头部手势不可用 | 回退到主键/返回键 |
-| 误完成或误删除 | 8 秒内返回撤销 |
+| ![眼镜界面列出负责人、动作、对象和时间，标明本地降级](docs/images/propose.png) | ![确认后出现一条待跟进事项，并提示八秒内可以撤销](docs/images/saved.png) |
 
-## 技术栈
+*画面来自 AIX 网页预览。预览环境未接入语音识别和语言模型，使用应用内置的「演示输入」和本地规则。*
 
-- JavaScript
-- Rokid AIUI / Ink 单文件页面
-- `SpeechRecognition`
-- `LanguageModel`
-- `wx Storage`
-- `wx.speech.playTTS`
-- Page World Awareness / `onHeadGesture`
+## 一次跟进如何形成
 
-没有自建后端、外部数据库或第三方模型 API。
+> 佩戴者说「我回头把资料发给小王。」
 
-## 项目结构
+应用识别出负责人和动作，但「回头」缺少具体时间。本地规则会追问时间。补充「今晚」后，界面进入待确认状态。此时按返回键，列表保持不变。按主键确认，事项才进入列表。
 
-```text
-.
-├── AGENTS.md                 # Agent 身份、触发条件、工具和失败规则
-├── app.js                    # 应用生命周期
-├── app.json                  # AIUI 页面注册
-├── lib/
-│   └── domain.js             # 决策校验、本地降级、Memory 视图和手势分类
-├── pages/index/index.ink     # HUD、ASR、模型调用、状态机和眼镜交互
-├── tests/domain.test.js      # 不依赖眼镜的确定性逻辑测试
-└── docs/
-    ├── architecture.md
-    └── testing.md
-```
+| 当前状态 | 可执行的操作 |
+| --- | --- |
+| 空闲或查看列表 | 按主键开始聆听，自然说完后进入分析 |
+| 等待补充 | 看屏幕或听播报，继续回答，也可以按主键立即回答 |
+| 等待确认 | 主键确认，返回键取消。可选点头或摇头 |
+| 浏览事项 | 上下滑选中具体事项，主键打开操作菜单 |
+| 操作菜单 | 上下滑选择完成或删除，主键生成提案，再次确认后生效 |
+| 刚完成修改 | 8 秒内按返回键撤销最近一次修改 |
 
-## 本地开发
+## 技术栈与职责
 
-要求：Node.js 20+。
+| 层次 | 技术 | 项目实现 |
+| --- | --- | --- |
+| 界面与输入 | Rokid AIUI、Ink、JavaScript | 在 480 × 352 的目标视口中切换聆听、提案、列表和操作菜单。列表最多显示三条，并保持选中项可见 |
+| 语音与手势 | `SpeechRecognition`、`wx.speech.playTTS`、World Awareness | 控制中文短时识别、追问播报、手势去抖和按键回退 |
+| 语义判断 | 宿主 `LanguageModel`、本地 JavaScript 规则 | 构造上下文，解析四类决策，校验缺失字段和更新目标。模型请求超时或响应无法解析时走本地规则 |
+| 事项管理 | `wx.getStorageSync`、`wx.setStorageSync` | 确认后写入，保留最近一次修改前的快照。写入失败时标记「仅会话」 |
+| 开发与验证 | Node.js 20+、`node:test`、AIX CLI 0.8.2、GitHub Actions | 在电脑上测试领域逻辑、生成应用包。仓库 CI 运行单元测试并打包 |
 
-```bash
-npm install
+宿主提供语音、语言模型、设备事件和存储接口。项目负责决定何时调用、如何验证结果、何时允许用户修改事项。应用没有自建后端或数据库。
+
+## 在电脑上运行
+
+在仓库根目录执行以下命令。只验证中文提取规则和状态判断时，运行 `npm test` 即可。
+
+```sh
+npm ci
 npm test
 npm run pack
+npx --no-install aix preview ../follow-up-assistant-v2.0.0.aix --html-out ../preview.html
 ```
 
-打包输出：
+打包文件位于项目上级目录。打开 `../preview.html` 查看界面，预览器需要加载 Ink Web SDK。若语音识别不可用，触发一次聆听后点击「演示输入」，即可检查提案、确认与撤销。完整的语音、手势和显示效果需要在 AIUI Studio 和目标眼镜上验证，详见[检查清单](docs/testing.md)。
 
-```text
-../follow-up-assistant-v2.0.0.aix
+<details>
+<summary>不接眼镜，复现上面的追问和提案</summary>
+
+```sh
+node --input-type=module <<'JS'
+import { buildQuickCaptureDecision as decide } from './lib/domain.js'
+const text = '我回头把资料发给小王'
+console.log(decide(text).missingFields)
+console.log(decide(text, '今晚').decision)
+JS
 ```
 
-将 `.aix` 上传到 AIUI Studio，绑定智能体后更新到 Rokid Glasses。World Awareness 需要支持 AIUI v0.16 能力的宿主；不可用时不会影响按键主流程。
+第一行输出 `[ '时间' ]`，第二行输出 `PROPOSE`。这段代码只计算提案，没有调用存储接口。
 
-## 最小验证话术
+</details>
 
-信息完整：
+## 维护入口
 
-```text
-我今晚把测试链接发给小王，明天下午一起验证眼镜端效果。
-```
+- [app.json](app.json) 注册页面，[app.js](app.js) 处理应用生命周期。
+- [pages/index/index.ink](pages/index/index.ink) 处理硬件输入、会话、状态切换、确认和屏幕渲染。
+- [语音识别](lib/recognition.js) 和 [模型会话](lib/analysis.js) 管理超时、取消和异常回退。[事项变更](lib/commitments.js) 在确认时核对目标，保留修改前的列表用于撤销。
+- [lib/domain.js](lib/domain.js) 定义提示词、决策校验、中文降级规则、列表窗口和手势分类。
+- [tests/domain.test.js](tests/domain.test.js) 覆盖可独立运行的规则。[架构说明](docs/architecture.md) 标出了容易混淆的决策与写入边界。
 
-需要澄清：
+## 数据与使用边界
 
-```text
-回头我把资料发给小王。
-```
+应用最多保留 30 条记录。调用宿主模型时，提示词包含本轮话语、补充回答和最多 5 条待跟进事项。应用不保存录音文件。本地快速暂存会把原话作为动作内容，确认后这段文字会随事项一起保存。宿主如何处理语音和模型请求取决于运行环境。
 
-Agent 应追问具体时间。回答：
+当前版本只管理本地事项，不提供后台定时提醒、日历同步、联系人解析或跨设备同步。
 
-```text
-今天晚上八点前。
-```
-
-普通评价：
-
-```text
-这个产品看起来挺不错。
-```
-
-Agent 应判断为无需跟进，不创建事项。
-
-## 已知限制
-
-- 不在后台持续监听，也不会自动从旁人对话中抽取承诺。
-- 本地降级规则只覆盖明确负责人、动作和常见中文时间表达，不等价于 LanguageModel。
-- 不提供后台提醒、日历同步、联系人解析或跨设备同步。
-- 头部手势的实际事件投递取决于眼镜型号和 AIUI Host 版本。
-- HUD 只展示少量当前事项；它是快速捕获与处理界面，不是完整项目管理器。
-
-## 隐私原则
-
-- 原始录音和完整 ASR 转写不持久化。
-- 未经确认，不新增、完成或删除事项。
-- 本地降级结果明确标注，不伪装成高置信度 AI 判断。
-
-## 参考资料
-
-- [Rokid AIUI](https://js.rokid.com/AIUI)
-- [AIUI 官方仓库](https://github.com/jsar-project/AIUI)
-- [AIUI Developer Skill](https://github.com/jsar-project/AIUI/tree/main/skills/aiui-dev)
-- [AIUI Samples](https://github.com/jsar-project/AIUI/tree/main/samples)
+[Rokid AIUI](https://js.rokid.com/AIUI) · [AIUI 示例](https://github.com/jsar-project/AIUI/tree/main/samples)
